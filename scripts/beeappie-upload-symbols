@@ -1,0 +1,177 @@
+#!/bin/bash
+# Uploads the symbols of an iOS or macOS build to BeeAppie, so crashes and hangs from release builds (which are stripped) show
+# the app's functions instead of offsets like "ShopApp + 0x4f3c4".
+#
+# As an Xcode Run Script build phase, after "Embed Frameworks" (no arguments: it finds the build's dSYMs):
+#     "${BUILD_DIR%/Build/*}/SourcePackages/checkouts/beeappie-ios/scripts/beeappie-upload-symbols"
+# The app's upload key (bu_…, dashboard → Crash reports → Readable crashes) comes from BEEAPPIE_UPLOAD_KEY in the build
+# environment (Xcode Cloud's secrets or the CI's), else from the app's line in ~/.beeappie/upload-keys
+# ("com.shop.app = bu_…"), which also works in Xcode opened from the Dock. It can only upload this app's symbols. Never put
+# it in the project: it would end up in git. Without it, the build only warns. BEEAPPIE_API_KEY is read too, for an upload key put there (a server
+# key, sk_…, is refused: BeeAppie takes symbols only with upload keys). With "User Script Sandboxing" on, add
+# "${DWARF_DSYM_FOLDER_PATH}/${DWARF_DSYM_FILE_NAME}" (and "$(HOME)/.beeappie/upload-keys", for the key) to the phase's
+# input files.
+#
+# Or by hand, e.g. for the dSYMs of an archive or downloaded from App Store Connect:
+#     BEEAPPIE_UPLOAD_KEY=bu_... beeappie-upload-symbols path/to/ShopApp.app.dSYM [more.dSYM …]
+#
+# BEEAPPIE_DRY_RUN=1 writes the files it would upload to ./beeappie-symbols instead, to see what is sent.
+#
+# Only names leave the machine: function names and addresses, never the code or the dSYM itself.
+set -u
+
+API_URL="${BEEAPPIE_API_URL:-https://api.beeappie.com}"
+API_URL="${API_URL%/}"
+
+warn() {
+    # Xcode shows "warning:" lines in the build log's issues.
+    echo "warning: BeeAppie: $*" >&2
+}
+
+KEY="${BEEAPPIE_UPLOAD_KEY:-${BEEAPPIE_API_KEY:-}}"
+KEYS_FILE="${BEEAPPIE_UPLOAD_KEYS_FILE:-$HOME/.beeappie/upload-keys}"
+
+# The key ~/.beeappie/upload-keys lists for bundle id $1 (case aside), else its "*" line: for Xcode opened from the Dock,
+# which never reads ~/.zshrc. One app's key per line ("com.shop.app = bu_…"), "#" starts a comment; the same file as
+# BeeAppie's other build tools. Nothing when there is no file, or the script sandbox can't read it.
+key_from_file() {
+    [ -f "$KEYS_FILE" ] || return 0
+    awk -v id="$(printf '%s' "$1" | tr 'A-Z' 'a-z')" '
+        { line = $0; sub(/^[ \t\r]+/, "", line); sub(/[ \t\r]+$/, "", line) }
+        line == "" || substr(line, 1, 1) == "#" { next }
+        {
+            i = index(line, "="); if (i <= 1) next
+            k = tolower(substr(line, 1, i - 1)); v = substr(line, i + 1)
+            sub(/[ \t]+$/, "", k); sub(/^[ \t]+/, "", v)
+            if (k == "" || v == "" || (k in keys)) next
+            keys[k] = v
+        }
+        END { if (id != "" && (id in keys)) print keys[id]; else if ("*" in keys) print keys["*"] }
+    ' "$KEYS_FILE" 2>/dev/null
+}
+
+# The "detail" of the API's error answer (problem details), else its start.
+detail() {
+    local text
+    text="$(sed -n 's/.*"detail":"\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1)"
+    [ -n "$text" ] && echo "$text" || head -c 300 "$1" 2>/dev/null
+}
+
+dsyms=()
+if [ $# -gt 0 ]; then
+    dsyms=("$@")
+elif [ -n "${DWARF_DSYM_FOLDER_PATH:-}" ]; then
+    if [ "${DEBUG_INFORMATION_FORMAT:-}" != "dwarf-with-dsym" ]; then
+        echo "BeeAppie: this configuration makes no dSYM (Debug Information Format is not \"DWARF with dSYM File\"); nothing to upload."
+        exit 0
+    fi
+    for dsym in "$DWARF_DSYM_FOLDER_PATH"/*.dSYM; do
+        [ -d "$dsym" ] && dsyms+=("$dsym")
+    done
+else
+    echo "Usage: BEEAPPIE_UPLOAD_KEY=bu_... $0 path/to/App.dSYM [more.dSYM …]" >&2
+    exit 1
+fi
+
+if [ ${#dsyms[@]} -eq 0 ]; then
+    warn "no dSYM found in ${DWARF_DSYM_FOLDER_PATH:-the arguments}."
+    exit 0
+fi
+
+# The app's bundle id: Xcode's, or, run by hand, the first dSYM's ("com.apple.xcode.dsym.com.shop.app").
+BUNDLE_ID="${PRODUCT_BUNDLE_IDENTIFIER:-}"
+if [ -z "$BUNDLE_ID" ]; then
+    BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${dsyms[0]}/Contents/Info.plist" 2>/dev/null)"
+    BUNDLE_ID="${BUNDLE_ID#com.apple.xcode.dsym.}"
+fi
+[ -n "$KEY" ] || KEY="$(key_from_file "$BUNDLE_ID")"
+if [ -z "$KEY" ] && [ -z "${BEEAPPIE_DRY_RUN:-}" ]; then
+    hint=""
+    if [ "${ENABLE_USER_SCRIPT_SANDBOXING:-}" = "YES" ]; then
+        hint=" With User Script Sandboxing on, add \$(HOME)/.beeappie/upload-keys to this phase's input files."
+    fi
+    warn "no upload key in BEEAPPIE_UPLOAD_KEY, nor for ${BUNDLE_ID:-this app} in $KEYS_FILE, so symbols were not uploaded. Crashes from this build will show offsets instead of function names.$hint"
+    exit 0
+fi
+
+work="$(mktemp -d -t beeappie-symbols)"
+trap 'rm -rf "$work"' EXIT
+
+for dsym in "${dsyms[@]}"; do
+    for dwarf in "$dsym"/Contents/Resources/DWARF/*; do
+        [ -f "$dwarf" ] || continue
+        name="$(basename "$dwarf")"
+        # BeeAppie's own frameworks are not the app's code.
+        case "$name" in BeeAppie|BeeAppiePush|BeeAppieUI) continue ;; esac
+
+        # "UUID: AF6CD2B5-F9A1-3003-A157-84C9B550366D (arm64) path": one line per architecture.
+        dwarfdump --uuid "$dwarf" | while read -r _ uuid arch _; do
+            arch="${arch#(}"
+            arch="${arch%)}"
+            uuid="$(echo "$uuid" | tr -d '-' | tr 'A-F' 'a-f')"
+            [ ${#uuid} -eq 32 ] || continue
+
+            # Where the binary's code starts in its own address space (0x100000000 for an app, 0 for a framework).
+            vmaddr="$(otool -arch "$arch" -l "$dwarf" | awk '$1 == "segname" && $2 == "__TEXT" { getline; print $2; exit }')"
+            vmaddr="${vmaddr#0x}"
+            [ -n "$vmaddr" ] || vmaddr=0
+
+            file="$work/$uuid.txt"
+            {
+                echo "BEEAPPIE-SYMBOLS 1"
+                echo "uuid $uuid"
+                echo "arch $arch"
+                echo "name $name"
+                echo "vmaddr $vmaddr"
+                echo "symbols"
+                # Functions (text symbols) by address, C++ names demangled by nm and Swift names by swift-demangle, without
+                # the leading underscore of C symbols.
+                nm -arch "$arch" -n -C --defined-only "$dwarf" 2>/dev/null \
+                    | awk '$2 == "t" || $2 == "T" { address = $1; $1 = ""; $2 = ""; sub(/^ +/, ""); sub(/^_/, ""); print address " " $0 }' \
+                    | xcrun swift-demangle --simplified
+            } > "$file"
+
+            count=$(($(wc -l < "$file") - 6))
+            if [ "$count" -le 0 ]; then
+                warn "no symbols in $name ($arch); skipped."
+                continue
+            fi
+
+            if [ -n "${BEEAPPIE_DRY_RUN:-}" ]; then
+                mkdir -p beeappie-symbols && cp "$file" "beeappie-symbols/$name-$arch-$uuid.txt"
+                echo "BeeAppie: would upload the symbols of $name ($arch, $uuid): $count functions."
+                continue
+            fi
+            gzip -9 -c "$file" > "$file.gz"
+            query="applicationId=${PRODUCT_BUNDLE_IDENTIFIER:-}&appVersion=${MARKETING_VERSION:-}"
+            status="$(curl -sS -o "$work/response" -D "$work/headers" -w '%{http_code}' -X PUT \
+                -H "Authorization: Bearer $KEY" -H "Content-Type: application/gzip" \
+                --data-binary @"$file.gz" "$API_URL/v1/manage/mappings/apple?$query" 2>"$work/curl-error")"
+            # What BeeAppie says about this build's setup, once.
+            if [ ! -f "$work/warned" ] && server_warning="$(grep -i '^X-BeeAppie-Warning:' "$work/headers" 2>/dev/null | head -n 1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//')" && [ -n "$server_warning" ]; then
+                warn "$server_warning"
+                touch "$work/warned"
+            fi
+            if [ "$status" = "200" ]; then
+                echo "BeeAppie: uploaded the symbols of $name ($arch, $uuid): $count functions."
+            elif [ "$status" = "402" ] && grep -q '"feature_not_in_plan"' "$work/response" 2>/dev/null; then
+                # The plan does not include it: the other binaries would be refused too, and retrying does not help.
+                warn "crash symbol uploads are not in your plan (they come with paid plans), so no symbols were uploaded. Crashes from this build will show offsets instead of function names."
+                exit 0
+            elif [ "$status" = "409" ] || [ "$status" = "400" ]; then
+                # Refused for good: other symbols were already uploaded for this binary, or the key is another app's.
+                warn "the symbols of $name ($arch) were not uploaded: $(detail "$work/response")"
+            elif [ "$status" = "402" ]; then
+                warn "the symbols of $name ($arch) were not uploaded: $(detail "$work/response")"
+                touch "$work/failed"
+            else
+                warn "could not upload the symbols of $name ($arch): ${status:-no response} $(cat "$work/response" "$work/curl-error" 2>/dev/null | head -c 300)"
+                touch "$work/failed"
+            fi
+        done
+    done
+done
+
+# A failed upload never fails the build: the app works the same, only its crash reports are less readable.
+[ -f "$work/failed" ] && warn "some symbols were not uploaded; run this script again with the build's dSYMs to retry."
+exit 0
