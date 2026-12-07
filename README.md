@@ -5,13 +5,15 @@ support chat, push notifications and ready-made SwiftUI screens for iOS and macO
 same API as the MAUI and Android SDKs. iOS 15 and macOS 12 and later.
 No dependencies: HTTP uses URLSession, so there is nothing to clash with the app's own libraries.
 
+**Try it first:** a SwiftUI sample app for iPhone, iPad and Mac, with a page per feature, in [BeeAppie/samples](https://github.com/BeeAppie/samples/tree/main/ios). It asks for your app's test key when it opens.
+
 ## Install
 
 In Xcode: File › Add Package Dependencies, enter `https://github.com/beeappie/beeappie-ios`, and add `BeeAppie` to your
 app target (and `BeeAppiePush` and `BeeAppieUI` if you use them). In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/beeappie/beeappie-ios", from: "1.0.0")
+.package(url: "https://github.com/beeappie/beeappie-ios", from: "1.1.0")
 ```
 
 The SDK comes as a prebuilt binary (XCFramework) and works with Xcode 26 and later. Your app key is in the dashboard
@@ -179,10 +181,35 @@ BeeAppieSDK.onEntitlementsChanged = { e in isPro = store.owns("pro") || e.has("p
 await BeeAppieSDK.refreshEntitlements() // e.g. on "Restore purchases"; fetched at start and back in the foreground anyway
 ```
 
+## Purchases on every device
+
+A purchase in one store unlocks the person's other devices. Report what your store code sees (at launch, after buying,
+after Restore purchases, and when it is refunded) and BeeAppie gives the entitlement to the person's account; their other
+devices join that account with a code, or by signing in. Reports are **not verified with the stores** (they are capped,
+shown on the user's page and revocable); the entitlement lasts until the purchase's end plus its grace days (7 by default).
+Say whether it is a subscription (with its end date) or bought once; report only purchases that give ongoing access, not
+consumables. Each entitlement counts purchases on every device (default) or only on the store's platform: elsewhere it is
+then in `entitlements.heldElsewhere`, never access, so the app can say where the person has it.
+
+```swift
+await BeeAppieSDK.reportPurchase(ReportPurchaseRequest( // never throws; offline, it is sent later
+    entitlement: "premium", store: .apple, productId: transaction.productID,
+    transactionId: String(transaction.originalID), expiresAt: transaction.expirationDate,
+    isActive: transaction.revocationDate == nil,
+    kind: transaction.productType == .autoRenewable ? .subscription : .oneTime))
+
+BeeAppieUI.present(.devices) // "Your devices": Add a device (shows a code), Join your other device (types it)
+// Own screens: createDeviceCode(), previewJoinAccount(code:), joinAccount(code:), removeDevice(_:)
+```
+
+The device showing the code is the account that stays; the one typing it joins with its data, chats and purchases. Where
+both had the same item, the account's stays and the other is kept aside (`getMergedCopies()`), never deleted. See
+[Purchases on every device](https://beeappie.com/docs#every-platform).
+
 ## User data
 
-Small JSON objects your app stores for each **signed-in** user (settings, favourites, progress, save slots), the same
-on all their devices and back after a reinstall. Turn on **User data** in the app's settings in the dashboard (paid
+Small JSON objects your app stores for each **signed-in** user or account joined with a code (settings, favourites, progress, save
+slots), the same on all their devices and back after a reinstall. Turn on **User data** in the app's settings in the dashboard (paid
 plans). Reads come from the copy on the device, so they work offline; writes apply at once and are sent when BeeAppie
 can be reached (last write wins). Writes made before the user signs in wait and are sent once they do.
 
